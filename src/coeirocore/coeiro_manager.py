@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 from typing import cast
 
@@ -44,6 +45,31 @@ def _world_f0(wave: np.ndarray, sampling_rate: int) -> tuple[np.ndarray, np.ndar
     world = load_pyworld()
     f0, time_axis = world.harvest(wave, sampling_rate)
     return world.stonemask(wave, f0, time_axis, sampling_rate), time_axis
+
+
+# CheapTrickとD4Cをフレーム区間に分け、Torchと同じCPUスレッド数で並列実行する。
+#
+# WORLDは呼び出しごとに安全用の微小な乱数を初期化するため、区間に分けると無音に近いフレームの値がわずかに変わる。
+def _chunked_world_spectra(
+    wave: np.ndarray, f0: np.ndarray, time_axis: np.ndarray, sampling_rate: int
+) -> tuple[np.ndarray, np.ndarray]:
+    world = load_pyworld()
+    bounds = np.linspace(0, f0.size, torch.get_num_threads() + 1, dtype=int)
+    spans = [(start, end) for start, end in pairwise(bounds) if start < end]
+    with ThreadPoolExecutor(max_workers=len(spans)) as executor:
+        futures = [
+            [
+                executor.submit(
+                    analysis, wave, f0[start:end], time_axis[start:end], sampling_rate
+                )
+                for start, end in spans
+            ]
+            for analysis in (world.cheaptrick, world.d4c)
+        ]
+        spectral_envelope, aperiodicity = (
+            np.concatenate([future.result() for future in group]) for group in futures
+        )
+    return spectral_envelope, aperiodicity
 
 
 # TorchとNumbaに、指定された同一のCPUスレッド数を設定する。
@@ -314,7 +340,9 @@ class MetaManager:
                 f"found {len(model_paths)} in {model_folder_path}"
             )
         try:
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            config = yaml.load(
+                config_path.read_text(encoding="utf-8"), Loader=yaml.CSafeLoader
+            )
         except (OSError, UnicodeError, yaml.YAMLError) as error:
             raise SpeakerInfoError(
                 f"Failed to read model config: {config_path}"
@@ -732,6 +760,8 @@ class AudioManager:
         synthesisで文末の無音をdecoderに通さず、無音で埋めるか
     chunked_decoding : bool
         約9秒を超える推論で、decoderを重なり付きで分割して実行するか
+    chunked_world_analysis : bool
+        synthesisのピッチと抑揚の変更で、WORLDのCheapTrickとD4Cをフレーム区間に分けて並列実行するか
     """
 
     def __init__(
@@ -751,6 +781,7 @@ class AudioManager:
         dangerous_skip_check: bool = False,
         skip_trailing_silence: bool = False,
         chunked_decoding: bool = False,
+        chunked_world_analysis: bool = False,
     ) -> None:
         if not _is_strict_int(fs) or fs <= 0:
             raise ValueError("fs must be a positive integer")
@@ -768,6 +799,8 @@ class AudioManager:
             raise TypeError("skip_trailing_silence must be a boolean")
         if not isinstance(chunked_decoding, bool):
             raise TypeError("chunked_decoding must be a boolean")
+        if not isinstance(chunked_world_analysis, bool):
+            raise TypeError("chunked_world_analysis must be a boolean")
         if cpu_num_threads is not None:
             if not _is_strict_int(cpu_num_threads) or cpu_num_threads < 0:
                 raise ValueError("cpu_num_threads must be zero or a positive integer")
@@ -799,6 +832,7 @@ class AudioManager:
         self._dangerous_skip_check = dangerous_skip_check
         self._skip_trailing_silence = skip_trailing_silence
         self._chunked_decoding = chunked_decoding
+        self._chunked_world_analysis = chunked_world_analysis
         self._current_model_key: ModelKey | None = None
         self.current_speaker_model: EspnetModel | None = None
         self._synthesis_lock = threading.RLock()
@@ -1085,6 +1119,11 @@ class AudioManager:
     def skip_trailing_silence(self) -> bool:
         return self._skip_trailing_silence
 
+    # synthesisでWORLDのCheapTrickとD4Cをフレーム区間に分けて並列実行するかを返す。
+    @property
+    def chunked_world_analysis(self) -> bool:
+        return self._chunked_world_analysis
+
     # 未加工のpredictとは分け、ネイティブAPIとVOICEVOX互換APIに同じ音声補正を適用する。
     def smooth_voice(
         self,
@@ -1258,7 +1297,13 @@ class AudioManager:
             if volume_scale != 1:
                 wav = self.volume(wav, volume_scale)
             if pitch_scale != 0 or intonation_scale != 1:
-                wav = self.pitch_intonation(wav, self.fs, pitch_scale, intonation_scale)
+                wav = self.pitch_intonation(
+                    wav,
+                    self.fs,
+                    pitch_scale,
+                    intonation_scale,
+                    chunked_world_analysis=self._chunked_world_analysis,
+                )
             if pre_phoneme_length != 0 or post_phoneme_length != 0:
                 wav = self.sil(wav, self.fs, pre_phoneme_length, post_phoneme_length)
             if output_sampling_rate != self.fs:
@@ -1395,9 +1440,16 @@ class AudioManager:
 
     @staticmethod
     def pitch_intonation(
-        wav: np.ndarray, fs: int, pitch_scale: float, intonation_scale: float
+        wav: np.ndarray,
+        fs: int,
+        pitch_scale: float,
+        intonation_scale: float,
+        *,
+        chunked_world_analysis: bool = False,
     ) -> np.ndarray:
-        f0, sp, ap = AudioManager.get_world(wav.astype(np.float64), fs)
+        f0, sp, ap = AudioManager.get_world(
+            wav.astype(np.float64), fs, chunked_world_analysis=chunked_world_analysis
+        )
         if pitch_scale != 0:
             f0 *= 2**pitch_scale
         if intonation_scale != 1:
@@ -1449,9 +1501,14 @@ class AudioManager:
 
     # WORLDで波形から基本周波数、スペクトル包絡、非周期性指標を抽出する。
     @staticmethod
-    def get_world(x: np.ndarray, fs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        world = load_pyworld()
+    def get_world(
+        x: np.ndarray, fs: int, *, chunked_world_analysis: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         f0_h, t_h = _world_f0(x, fs)
+        if chunked_world_analysis:
+            sp_h, ap_h = _chunked_world_spectra(x, f0_h, t_h, fs)
+            return f0_h, sp_h, ap_h
+        world = load_pyworld()
         # cheaptrickとd4cは互いに独立でGILを解放するため、並行実行しても結果は直列実行と一致する。
         # スレッドの起動コストは解析時間に比べて無視できるため、常駐させず呼び出しごとに作る。
         with ThreadPoolExecutor(max_workers=1) as executor:

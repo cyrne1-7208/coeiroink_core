@@ -329,6 +329,20 @@ def test_convolution_reuses_backend_across_dynamic_lengths(
     for length in (5, 11, 23):
         input_tensor = torch.randn(2, 4, length)
         expected = cpu_module(input_tensor)
-        with OpenCLVitsMode():
-            actual = opencl_module(input_tensor.to(_OCL_DEVICE))
+        actual = opencl_module(input_tensor.to(_OCL_DEVICE))
         _assert_same(expected, _to_cpu(actual))
+
+
+# VITSの推論で転置により非連続になったテンソルからも、連続テンソルと同じ乱数を作れることを検証する。
+def test_vits_mode_runs_randn_like_on_non_contiguous_input() -> None:
+    source = torch.randn(1, 7, 4).to(_OCL_DEVICE).transpose(1, 2)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        torch.randn_like(source)
+
+    torch.manual_seed(5)
+    expected = torch.randn_like(source.contiguous())
+    torch.manual_seed(5)
+    with OpenCLVitsMode():
+        actual = torch.randn_like(source)
+
+    _assert_same(_to_cpu(expected), _to_cpu(actual))

@@ -44,6 +44,7 @@ coeiroink_core/
 | `voice_smoothing` | `False` | `True`で`synthesis`時の母音の揺れを抑制。`predict`と`predict_with_duration`は対象外で、Engineは`--experimental voice-smoothing` |
 | `skip_trailing_silence` | `False` | `True`で`synthesis`時に文末の無音のdecoder処理を省略。`predict`と`predict_with_duration`は呼び出しごとに指定し、Engineは`--experimental skip-trailing-silence` |
 | `chunked_decoding` | `False` | `True`で約9秒を超える推論のdecoderを分割実行。Engineは`--experimental chunked-decoding` |
+| `chunked_world_analysis` | `False` | `True`で`synthesis`時のピッチと抑揚の変更に使うWORLDのCheapTrickとD4Cをフレーム区間に分けて並列実行。`get_world`と`pitch_intonation`は呼び出しごとに指定し、Engineは`--experimental chunked-world-analysis` |
 
 ### メモリ管理
 

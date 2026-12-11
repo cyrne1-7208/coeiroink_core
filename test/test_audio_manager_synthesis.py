@@ -389,7 +389,40 @@ def test_chunked_decoding_is_passed_to_model_loading(
     assert captured == [False, True]
 
 
-@pytest.mark.parametrize("option", ["skip_trailing_silence", "chunked_decoding"])
+def test_chunked_world_analysis_is_passed_to_world_analysis(
+    speaker_layout: SpeakerLayout,
+    fake_espnet_model_cls: type,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    speaker_layout.add_speaker()
+    captured: list[bool] = []
+
+    def fake_get_world(
+        _wave: np.ndarray, _fs: int, *, chunked_world_analysis: bool
+    ) -> tuple[np.ndarray, None, None]:
+        captured.append(chunked_world_analysis)
+        return np.array([100.0]), None, None
+
+    fake_world = MagicMock()
+    fake_world.synthesize.return_value = np.zeros(32)
+    monkeypatch.setattr(coeiro_manager, "EspnetModel", fake_espnet_model_cls)
+    monkeypatch.setattr(coeiro_manager, "load_pyworld", lambda: fake_world)
+    monkeypatch.setattr(AudioManager, "get_world", staticmethod(fake_get_world))
+
+    for chunked_world_analysis in (False, True):
+        manager = AudioManager(
+            speaker_info_dir=speaker_layout.root,
+            chunked_world_analysis=chunked_world_analysis,
+        )
+        manager.synthesis(["a"], speaker_layout.style_id, pitch_scale=0.1)
+        assert manager.chunked_world_analysis is chunked_world_analysis
+
+    assert captured == [False, True]
+
+
+@pytest.mark.parametrize(
+    "option", ["skip_trailing_silence", "chunked_decoding", "chunked_world_analysis"]
+)
 def test_rejects_non_boolean_experimental_options(
     speaker_layout: SpeakerLayout,
     option: str,

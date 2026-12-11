@@ -60,7 +60,11 @@ def test_pitch_intonation_preserves_unvoiced_f0_frames(
         AudioManager,
         "get_world",
         staticmethod(
-            lambda _wave, _rate: (np.array([0.0, 100.0, 200.0, 0.0]), None, None)
+            lambda _wave, _rate, **_options: (
+                np.array([0.0, 100.0, 200.0, 0.0]),
+                None,
+                None,
+            )
         ),
     )
     monkeypatch.setattr(coeiro_manager, "load_pyworld", lambda: fake_world)
@@ -94,8 +98,30 @@ def test_get_world_matches_serial_pyworld_analysis() -> None:
     assert (actual_ap.dtype, actual_ap.shape) == (expected_ap.dtype, expected_ap.shape)
 
 
+def test_chunked_get_world_keeps_f0_and_spectral_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sampling_rate = 44100
+    wave = _synthetic_voiced_wave(sampling_rate, 1.5)
+    expected_f0, expected_sp, expected_ap = AudioManager.get_world(wave, sampling_rate)
+    # 実行環境のCPU数によらず、区間の境界を含む分割を検証する。
+    monkeypatch.setattr(coeiro_manager.torch, "get_num_threads", lambda: 3)
+
+    actual = AudioManager.get_world(wave, sampling_rate, chunked_world_analysis=True)
+    repeated = AudioManager.get_world(wave, sampling_rate, chunked_world_analysis=True)
+
+    actual_f0, actual_sp, actual_ap = actual
+    assert np.array_equal(actual_f0, expected_f0)
+    np.testing.assert_allclose(actual_sp, expected_sp, rtol=1e-6)
+    assert (actual_ap.dtype, actual_ap.shape) == (expected_ap.dtype, expected_ap.shape)
+    for actual_value, repeated_value in zip(actual, repeated, strict=True):
+        assert np.array_equal(actual_value, repeated_value)
+
+
+@pytest.mark.parametrize("chunked_world_analysis", [False, True])
 def test_get_world_propagates_cheaptrick_error(
     monkeypatch: pytest.MonkeyPatch,
+    chunked_world_analysis: bool,
 ) -> None:
     def failing_cheaptrick(*args: object, **kwargs: object) -> None:
         raise RuntimeError("cheaptrick failed")
@@ -105,4 +131,6 @@ def test_get_world_propagates_cheaptrick_error(
 
     wave = _synthetic_voiced_wave(16000, 0.3)
     with pytest.raises(RuntimeError, match="cheaptrick failed"):
-        AudioManager.get_world(wave, 16000)
+        AudioManager.get_world(
+            wave, 16000, chunked_world_analysis=chunked_world_analysis
+        )
