@@ -17,6 +17,7 @@ import torch
 import yaml
 
 from .devices import DeviceBackend, DeviceSelection, normalize_backend, resolve_device
+from .directml import DirectMLVitsMode
 from .espnet_inference import optimize_espnet_for_inference
 from .espnet_vits_loader import load_generator_only_text_to_speech
 from .model_memory import model_load_memory_error
@@ -659,12 +660,16 @@ class EspnetModel:
     ) -> dict:
         np.random.seed(seed)
         torch.manual_seed(seed)
-        dispatch_mode = (
-            OpenCLVitsMode()
-            if self.device_selection.backend is DeviceBackend.OPENCL
-            else nullcontext()
-        )
-        with torch.inference_mode(), dispatch_mode:
+        backend = self.device_selection.backend
+        grad_mode: AbstractContextManager[object] = torch.inference_mode()
+        dispatch_mode: AbstractContextManager[object] = nullcontext()
+        if backend is DeviceBackend.OPENCL:
+            dispatch_mode = OpenCLVitsMode()
+        elif backend is DeviceBackend.DIRECTML:
+            # DirectMLバックエンドはinference_mode内で既存テンソルのviewを作れないため、no_gradで推論する。
+            grad_mode = torch.no_grad()
+            dispatch_mode = DirectMLVitsMode()
+        with grad_mode, dispatch_mode:
             if not self._supports_speed_control:
                 return self.tts_model(text)
             return self.tts_model(

@@ -5,16 +5,19 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import NoneType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from coeirocore import coeiro_manager
 from coeirocore.coeiro_manager import EspnetModel
 from coeirocore.devices import DeviceBackend, resolve_device
+from coeirocore.directml import DirectMLVitsMode
+from coeirocore.opencl import OpenCLVitsMode
 
 
 def test_smoothing_text_encoding_uses_the_models_normalizer() -> None:
@@ -95,16 +98,31 @@ def test_espnet_model_passes_runtime_device_as_string(
     assert captured["device"] == "cpu"
 
 
-def test_espnet_inference_runs_in_inference_mode() -> None:
+# DirectMLだけはinference_mode内でviewを作れないため、no_gradで推論することを検証する。
+@pytest.mark.parametrize(
+    ("backend", "inference_mode", "dispatch_mode"),
+    [
+        (DeviceBackend.CPU, True, NoneType),
+        (DeviceBackend.OPENCL, True, OpenCLVitsMode),
+        (DeviceBackend.DIRECTML, False, DirectMLVitsMode),
+    ],
+)
+def test_espnet_inference_selects_backend_modes(
+    backend: DeviceBackend,
+    inference_mode: bool,
+    dispatch_mode: type,
+) -> None:
     class FakeTextToSpeech:
         def __call__(self, _text: str) -> dict[str, torch.Tensor]:
-            assert torch.is_inference_mode_enabled()
+            assert torch.is_inference_mode_enabled() is inference_mode
+            assert not torch.is_grad_enabled()
+            assert type(_get_current_dispatch_mode()) is dispatch_mode
             return {"wav": torch.zeros(1)}
 
     model = EspnetModel.__new__(EspnetModel)
     model.tts_model = FakeTextToSpeech()
     model._supports_speed_control = False
-    model.device_selection = SimpleNamespace(backend=DeviceBackend.CPU)
+    model.device_selection = SimpleNamespace(backend=backend)
 
     result = model._run_inference("test", seed=0)
 
